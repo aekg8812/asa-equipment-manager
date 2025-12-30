@@ -258,11 +258,8 @@ def all_status():
 @app.route('/add', methods=['POST'])
 @login_required
 def add_item():
-    # PostgreSQLのSERIAL型を使うため、IDの手動指定は本来不要ですが、
-    # 既存コードに合わせてID入力を維持するか、自動採番にするか選べます。
-    # ここでは既存機能（ID手動入力）を維持します。
     try:
-        id_val = request.form['id'] # idは予約語なので変数名変更
+        id_val = request.form['id']
         name = request.form['name']
         category = request.form['category']
         image_filename = None
@@ -276,7 +273,6 @@ def add_item():
         
         conn = get_db_connection()
         cur = conn.cursor()
-        # IDを指定して挿入
         cur.execute('INSERT INTO equipment (id, name, category, status, borrower, image_filename) VALUES (%s, %s, %s, %s, %s, %s)',
                      (id_val, name, category, '在庫あり', '', image_filename))
         conn.commit()
@@ -460,17 +456,15 @@ def delete_account():
         flash('削除中にエラーが発生しました。', 'danger')
         return redirect('/mypage')
 
-# --- DB初期化（初回のみ） ---
+# --- DB初期化・アプリ起動 ---
+# Gunicornでの起動時にもinit_dbが走るように、トップレベルでtry-exceptを実行
+try:
+    print("データベースの初期化（テーブル作成）を開始します...")
+    init_db()
+    print("データベースの初期化が完了しました！")
+except Exception as e:
+    # 開発環境などで環境変数が読み込めない場合のエラーをキャッチして続行させる
+    print(f"DB初期化スキップ（またはエラー）: {e}")
+
 if __name__ == '__main__':
-    # ローカル実行時も、DATABASE_URLが設定されていればPostgreSQLを使う
-    # 設定されていなければエラーになるか、開発用SQLiteにフォールバックするロジックが必要だが
-    # 今回はクラウド移行を優先し、ローカルでの実行は想定から外す（またはローカルでも環境変数を設定する前提）
-    # app.run(debug=True)
-    
-    # クラウド上でテーブルを作るため、起動時にinit_dbを呼ぶ
-    try:
-        init_db()
-    except Exception as e:
-        print(f"DB接続エラー（ローカル実行時は無視してください）: {e}")
-        
     app.run(debug=True)
