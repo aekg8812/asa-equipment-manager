@@ -19,7 +19,12 @@
             </span>
             <div class="d-flex align-items-center gap-2">
                 {% if current_user.is_authenticated %}
-                    <span class="text-white me-2">ようこそ、{{ current_user.username }} さん</span>
+                    <span class="text-white me-2 d-none d-md-inline">ようこそ、{{ current_user.username }} さん</span>
+                    
+                    <a href="/all_status" class="btn btn-info btn-sm text-white">
+                        <i class="bi bi-bar-chart-fill"></i> 全体
+                    </a>
+                    
                     <a href="/mypage" class="btn btn-primary btn-sm">
                         <i class="bi bi-person-circle"></i> マイページ
                     </a>
@@ -153,9 +158,13 @@
                                             <button type="submit" class="btn btn-sm btn-primary">借りる</button>
                                         </form>
                                     {% else %}
-                                        <form action="/return/{{ item['id'] }}" method="post">
-                                            <button type="submit" class="btn btn-sm btn-outline-success">返却</button>
-                                        </form>
+                                        {% if item['borrower'] == current_user.username %}
+                                            <form action="/return/{{ item['id'] }}" method="post">
+                                                <button type="submit" class="btn btn-sm btn-outline-success">返却</button>
+                                            </form>
+                                        {% else %}
+                                            <button class="btn btn-sm btn-secondary" disabled>貸出中</button>
+                                        {% endif %}
                                     {% endif %}
                                 {% else %}
                                     <span class="text-muted" style="font-size:0.8rem;">要ログイン</span>

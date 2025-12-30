@@ -50,7 +50,6 @@ def init_db():
     conn = sqlite3.connect('club_assets.db')
     cursor = conn.cursor()
     
-    # 1. 備品
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS equipment (
             id INTEGER PRIMARY KEY,
@@ -61,7 +60,6 @@ def init_db():
             image_filename TEXT 
         )
     ''')
-    # 2. カテゴリ
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,7 +67,6 @@ def init_db():
             display_order INTEGER DEFAULT 0
         )
     ''')
-    # 3. ユーザー
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,7 +74,6 @@ def init_db():
             password_hash TEXT NOT NULL
         )
     ''')
-    # 4. 履歴
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,11 +117,9 @@ def register():
         username = request.form['username']
         password = request.form['password']
         confirm_password = request.form['confirm_password']
-
         if password != confirm_password:
             flash('パスワード（確認用）が一致しません。', 'danger')
             return render_template('register.html')
-
         conn = get_db_connection()
         try:
             hashed_password = generate_password_hash(password)
@@ -175,7 +169,6 @@ def reset_password():
         else:
             flash('そのユーザー名は登録されていません。', 'danger')
             return redirect('/reset_password')
-
     if request.method == 'POST' and 'reset_pass' in request.form:
         user_id = request.form['user_id']
         new_password = request.form['new_password']
@@ -190,7 +183,6 @@ def reset_password():
         conn.close()
         flash('パスワードを再設定しました。ログインしてください。', 'success')
         return redirect('/login')
-
     return render_template('reset_password.html', step='input_user')
 
 # --- 備品・カテゴリ管理 ---
@@ -203,6 +195,23 @@ def mypage():
     history_items = conn.execute('SELECT * FROM history WHERE user_id = ? ORDER BY id DESC', (current_user.id,)).fetchall()
     conn.close()
     return render_template('mypage.html', current_items=current_items, history_items=history_items)
+
+# --- ★新機能：全体状況確認 ---
+@app.route('/all_status')
+@login_required
+def all_status():
+    conn = get_db_connection()
+    # 全会員リスト
+    users = conn.execute('SELECT * FROM users ORDER BY id').fetchall()
+    # 全体の貸出履歴（ユーザー名付き）
+    all_history = conn.execute('''
+        SELECT h.*, u.username 
+        FROM history h 
+        LEFT JOIN users u ON h.user_id = u.id 
+        ORDER BY h.id DESC
+    ''').fetchall()
+    conn.close()
+    return render_template('all_status.html', users=users, all_history=all_history)
 
 @app.route('/add', methods=['POST'])
 @login_required
@@ -265,7 +274,9 @@ def borrow_item(id):
     borrower_name = current_user.username
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     conn = get_db_connection()
+    # 状態更新
     conn.execute('UPDATE equipment SET status = ?, borrower = ? WHERE id = ?', ('貸出中', borrower_name, id))
+    # 履歴記録
     item_name = conn.execute('SELECT name FROM equipment WHERE id = ?', (id,)).fetchone()['name']
     conn.execute('INSERT INTO history (user_id, equipment_id, equipment_name, borrow_date, return_date) VALUES (?, ?, ?, ?, ?)', 
                  (current_user.id, id, item_name, now, None))
@@ -274,11 +285,21 @@ def borrow_item(id):
     flash(f'{borrower_name} さんとして借りました！', 'success')
     return redirect('/')
 
+# --- ★変更：返却機能（本人チェック付き） ---
 @app.route('/return/<int:id>', methods=['POST'])
 @login_required
 def return_item(id):
-    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     conn = get_db_connection()
+    # 備品情報を取得
+    item = conn.execute('SELECT * FROM equipment WHERE id = ?', (id,)).fetchone()
+    
+    # ★セキュリティチェック：借りている人と、今ログインしている人が違う場合
+    if item['borrower'] != current_user.username:
+        conn.close()
+        flash('エラー：他人が借りている備品を返却することはできません。', 'danger')
+        return redirect('/')
+
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     conn.execute('UPDATE equipment SET status = ?, borrower = ? WHERE id = ?', ('在庫あり', '', id))
     conn.execute('UPDATE history SET return_date = ? WHERE user_id = ? AND equipment_id = ? AND return_date IS NULL', (now, current_user.id, id))
     conn.commit()
@@ -339,20 +360,15 @@ def reorder_categories():
     conn.close()
     return jsonify({'status': 'success'})
 
-# --- ★追加：アカウント削除機能 ---
 @app.route('/delete_account', methods=['POST'])
 @login_required
 def delete_account():
     conn = get_db_connection()
-    # 1. 未返却の備品チェック
     borrowing_count = conn.execute('SELECT count(*) FROM equipment WHERE borrower = ?', (current_user.username,)).fetchone()[0]
-    
     if borrowing_count > 0:
         flash(f'未返却の備品が {borrowing_count} 個あります。全て返却してから退会してください。', 'danger')
         conn.close()
         return redirect('/mypage')
-
-    # 2. 削除実行
     try:
         conn.execute('DELETE FROM users WHERE id = ?', (current_user.id,))
         conn.commit()
