@@ -1,6 +1,7 @@
 import os
-from flask import Flask, render_template, request, redirect, url_for, jsonify, flash, session
-import sqlite3
+from flask import Flask, render_template, request, redirect, url_for, jsonify, flash
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
@@ -23,7 +24,10 @@ class User(UserMixin):
 @login_manager.user_loader
 def load_user(user_id):
     conn = get_db_connection()
-    user = conn.execute('SELECT * FROM users WHERE id = ?', (user_id,)).fetchone()
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM users WHERE id = %s', (user_id,))
+    user = cur.fetchone()
+    cur.close()
     conn.close()
     if user:
         return User(user['id'], user['username'], user['password_hash'])
@@ -38,21 +42,26 @@ os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
-# --- DB設定 ---
+# --- DB設定 (PostgreSQL対応) ---
 def get_db_connection():
-    if not os.path.exists('club_assets.db'):
-        init_db()
-    conn = sqlite3.connect('club_assets.db')
-    conn.row_factory = sqlite3.Row
+    # Renderの環境変数からURLを取得
+    database_url = os.environ.get('DATABASE_URL')
+    if database_url:
+        conn = psycopg2.connect(database_url, cursor_factory=RealDictCursor)
+    else:
+        # ローカル動作確認用（エラーにならないように簡易的な措置）
+        # 本番では必ずDATABASE_URLが設定されているはずです
+        raise Exception("DATABASE_URLが見つかりません。RenderのEnvironment設定を確認してください。")
     return conn
 
 def init_db():
-    conn = sqlite3.connect('club_assets.db')
-    cursor = conn.cursor()
+    conn = get_db_connection()
+    cur = conn.cursor()
     
-    cursor.execute('''
+    # 1. 備品 (AUTOINCREMENT -> SERIAL)
+    cur.execute('''
         CREATE TABLE IF NOT EXISTS equipment (
-            id INTEGER PRIMARY KEY,
+            id SERIAL PRIMARY KEY,
             name TEXT NOT NULL,
             category TEXT,
             status TEXT DEFAULT '在庫あり',
@@ -60,23 +69,26 @@ def init_db():
             image_filename TEXT 
         )
     ''')
-    cursor.execute('''
+    # 2. カテゴリ
+    cur.execute('''
         CREATE TABLE IF NOT EXISTS categories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             name TEXT NOT NULL UNIQUE,
             display_order INTEGER DEFAULT 0
         )
     ''')
-    cursor.execute('''
+    # 3. ユーザー
+    cur.execute('''
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             username TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL
         )
     ''')
-    cursor.execute('''
+    # 4. 履歴
+    cur.execute('''
         CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             user_id INTEGER,
             equipment_id INTEGER,
             equipment_name TEXT,
@@ -85,11 +97,15 @@ def init_db():
         )
     ''')
     
-    if cursor.execute('SELECT count(*) FROM categories').fetchone()[0] == 0:
+    # カテゴリ初期データ確認
+    cur.execute('SELECT count(*) FROM categories')
+    if cur.fetchone()['count'] == 0:
         default_categories = ['テント・タープ', '寝具', '調理器具', '照明', 'その他']
         for i, name in enumerate(default_categories):
-            cursor.execute('INSERT INTO categories (name, display_order) VALUES (?, ?)', (name, i))
+            cur.execute('INSERT INTO categories (name, display_order) VALUES (%s, %s)', (name, i))
+
     conn.commit()
+    cur.close()
     conn.close()
 
 # --- ルート ---
@@ -97,15 +113,22 @@ def init_db():
 @app.route('/')
 def index():
     conn = get_db_connection()
+    cur = conn.cursor()
     search_query = request.args.get('q')
     category_filter = request.args.get('category')
+    
     if search_query:
-        items = conn.execute('SELECT * FROM equipment WHERE name LIKE ? ORDER BY id', ('%' + search_query + '%',)).fetchall()
+        cur.execute('SELECT * FROM equipment WHERE name LIKE %s ORDER BY id', ('%' + search_query + '%',))
     elif category_filter:
-        items = conn.execute('SELECT * FROM equipment WHERE category = ? ORDER BY id', (category_filter,)).fetchall()
+        cur.execute('SELECT * FROM equipment WHERE category = %s ORDER BY id', (category_filter,))
     else:
-        items = conn.execute('SELECT * FROM equipment ORDER BY id').fetchall()
-    categories = conn.execute('SELECT * FROM categories ORDER BY display_order').fetchall()
+        cur.execute('SELECT * FROM equipment ORDER BY id')
+    items = cur.fetchall()
+
+    cur.execute('SELECT * FROM categories ORDER BY display_order')
+    categories = cur.fetchall()
+    
+    cur.close()
     conn.close()
     return render_template('index.html', items=items, categories=categories, q=search_query, current_category=category_filter)
 
@@ -120,16 +143,20 @@ def register():
         if password != confirm_password:
             flash('パスワード（確認用）が一致しません。', 'danger')
             return render_template('register.html')
+        
         conn = get_db_connection()
+        cur = conn.cursor()
         try:
             hashed_password = generate_password_hash(password)
-            conn.execute('INSERT INTO users (username, password_hash) VALUES (?, ?)', (username, hashed_password))
+            cur.execute('INSERT INTO users (username, password_hash) VALUES (%s, %s)', (username, hashed_password))
             conn.commit()
             flash('登録完了！ログインしてください。', 'success')
             return redirect('/login')
-        except sqlite3.IntegrityError:
+        except psycopg2.IntegrityError:
+            conn.rollback() # エラー時はロールバックが必要
             flash('そのユーザー名は既に使用されています。', 'danger')
         finally:
+            cur.close()
             conn.close()
     return render_template('register.html')
 
@@ -139,8 +166,12 @@ def login():
         username = request.form['username']
         password = request.form['password']
         conn = get_db_connection()
-        user_data = conn.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+        cur = conn.cursor()
+        cur.execute('SELECT * FROM users WHERE username = %s', (username,))
+        user_data = cur.fetchone()
+        cur.close()
         conn.close()
+        
         if user_data and check_password_hash(user_data['password_hash'], password):
             user = User(user_data['id'], user_data['username'], user_data['password_hash'])
             login_user(user)
@@ -162,13 +193,17 @@ def reset_password():
     if request.method == 'POST' and 'check_user' in request.form:
         username = request.form['username']
         conn = get_db_connection()
-        user = conn.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+        cur = conn.cursor()
+        cur.execute('SELECT * FROM users WHERE username = %s', (username,))
+        user = cur.fetchone()
+        cur.close()
         conn.close()
         if user:
             return render_template('reset_password.html', step='new_pass', user_id=user['id'], username=username)
         else:
             flash('そのユーザー名は登録されていません。', 'danger')
             return redirect('/reset_password')
+            
     if request.method == 'POST' and 'reset_pass' in request.form:
         user_id = request.form['user_id']
         new_password = request.form['new_password']
@@ -177,9 +212,11 @@ def reset_password():
             flash('新しいパスワードが一致しません。', 'danger')
             return redirect('/reset_password')
         conn = get_db_connection()
+        cur = conn.cursor()
         new_hash = generate_password_hash(new_password)
-        conn.execute('UPDATE users SET password_hash = ? WHERE id = ?', (new_hash, user_id))
+        cur.execute('UPDATE users SET password_hash = %s WHERE id = %s', (new_hash, user_id))
         conn.commit()
+        cur.close()
         conn.close()
         flash('パスワードを再設定しました。ログインしてください。', 'success')
         return redirect('/login')
@@ -191,33 +228,41 @@ def reset_password():
 @login_required
 def mypage():
     conn = get_db_connection()
-    current_items = conn.execute('SELECT * FROM equipment WHERE borrower = ?', (current_user.username,)).fetchall()
-    history_items = conn.execute('SELECT * FROM history WHERE user_id = ? ORDER BY id DESC', (current_user.id,)).fetchall()
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM equipment WHERE borrower = %s', (current_user.username,))
+    current_items = cur.fetchall()
+    cur.execute('SELECT * FROM history WHERE user_id = %s ORDER BY id DESC', (current_user.id,))
+    history_items = cur.fetchall()
+    cur.close()
     conn.close()
     return render_template('mypage.html', current_items=current_items, history_items=history_items)
 
-# --- ★新機能：全体状況確認 ---
 @app.route('/all_status')
 @login_required
 def all_status():
     conn = get_db_connection()
-    # 全会員リスト
-    users = conn.execute('SELECT * FROM users ORDER BY id').fetchall()
-    # 全体の貸出履歴（ユーザー名付き）
-    all_history = conn.execute('''
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM users ORDER BY id')
+    users = cur.fetchall()
+    cur.execute('''
         SELECT h.*, u.username 
         FROM history h 
         LEFT JOIN users u ON h.user_id = u.id 
         ORDER BY h.id DESC
-    ''').fetchall()
+    ''')
+    all_history = cur.fetchall()
+    cur.close()
     conn.close()
     return render_template('all_status.html', users=users, all_history=all_history)
 
 @app.route('/add', methods=['POST'])
 @login_required
 def add_item():
+    # PostgreSQLのSERIAL型を使うため、IDの手動指定は本来不要ですが、
+    # 既存コードに合わせてID入力を維持するか、自動採番にするか選べます。
+    # ここでは既存機能（ID手動入力）を維持します。
     try:
-        id = request.form['id']
+        id_val = request.form['id'] # idは予約語なので変数名変更
         name = request.form['name']
         category = request.form['category']
         image_filename = None
@@ -228,22 +273,30 @@ def add_item():
                 timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S_')
                 image_filename = timestamp + filename
                 file.save(os.path.join(app.config['UPLOAD_FOLDER'], image_filename))
+        
         conn = get_db_connection()
-        conn.execute('INSERT INTO equipment (id, name, category, status, borrower, image_filename) VALUES (?, ?, ?, ?, ?, ?)',
-                     (id, name, category, '在庫あり', '', image_filename))
+        cur = conn.cursor()
+        # IDを指定して挿入
+        cur.execute('INSERT INTO equipment (id, name, category, status, borrower, image_filename) VALUES (%s, %s, %s, %s, %s, %s)',
+                     (id_val, name, category, '在庫あり', '', image_filename))
         conn.commit()
+        cur.close()
         conn.close()
         return redirect('/')
-    except sqlite3.IntegrityError:
-        flash(f"エラー：ID {id} は登録できませんでした。", 'danger')
+    except psycopg2.IntegrityError:
+        flash(f"エラー：ID {id_val} は登録できませんでした。", 'danger')
         return redirect('/')
 
 @app.route('/edit/<int:id>', methods=['GET', 'POST'])
 @login_required
 def edit_item(id):
     conn = get_db_connection()
-    item = conn.execute('SELECT * FROM equipment WHERE id = ?', (id,)).fetchone()
-    categories = conn.execute('SELECT * FROM categories ORDER BY display_order').fetchall()
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM equipment WHERE id = %s', (id,))
+    item = cur.fetchone()
+    cur.execute('SELECT * FROM categories ORDER BY display_order')
+    categories = cur.fetchall()
+
     if request.method == 'POST':
         try:
             new_id = request.form['id']
@@ -257,14 +310,19 @@ def edit_item(id):
                     timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S_')
                     new_image_filename = timestamp + filename
                     file.save(os.path.join(app.config['UPLOAD_FOLDER'], new_image_filename))
-            conn.execute('UPDATE equipment SET id = ?, name = ?, category = ?, image_filename = ? WHERE id = ?', 
+            cur.execute('UPDATE equipment SET id = %s, name = %s, category = %s, image_filename = %s WHERE id = %s', 
                          (new_id, name, category, new_image_filename, id))
             conn.commit()
+            cur.close()
             conn.close()
             return redirect('/')
-        except sqlite3.IntegrityError:
+        except psycopg2.IntegrityError:
+            conn.rollback()
+            cur.close()
             conn.close()
             return render_template('edit.html', item=item, categories=categories, error=f"エラー：ID重複")
+    
+    cur.close()
     conn.close()
     return render_template('edit.html', item=item, categories=categories)
 
@@ -274,35 +332,37 @@ def borrow_item(id):
     borrower_name = current_user.username
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     conn = get_db_connection()
-    # 状態更新
-    conn.execute('UPDATE equipment SET status = ?, borrower = ? WHERE id = ?', ('貸出中', borrower_name, id))
-    # 履歴記録
-    item_name = conn.execute('SELECT name FROM equipment WHERE id = ?', (id,)).fetchone()['name']
-    conn.execute('INSERT INTO history (user_id, equipment_id, equipment_name, borrow_date, return_date) VALUES (?, ?, ?, ?, ?)', 
+    cur = conn.cursor()
+    cur.execute('UPDATE equipment SET status = %s, borrower = %s WHERE id = %s', ('貸出中', borrower_name, id))
+    cur.execute('SELECT name FROM equipment WHERE id = %s', (id,))
+    item_name = cur.fetchone()['name']
+    cur.execute('INSERT INTO history (user_id, equipment_id, equipment_name, borrow_date, return_date) VALUES (%s, %s, %s, %s, %s)', 
                  (current_user.id, id, item_name, now, None))
     conn.commit()
+    cur.close()
     conn.close()
     flash(f'{borrower_name} さんとして借りました！', 'success')
     return redirect('/')
 
-# --- ★変更：返却機能（本人チェック付き） ---
 @app.route('/return/<int:id>', methods=['POST'])
 @login_required
 def return_item(id):
     conn = get_db_connection()
-    # 備品情報を取得
-    item = conn.execute('SELECT * FROM equipment WHERE id = ?', (id,)).fetchone()
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM equipment WHERE id = %s', (id,))
+    item = cur.fetchone()
     
-    # ★セキュリティチェック：借りている人と、今ログインしている人が違う場合
     if item['borrower'] != current_user.username:
+        cur.close()
         conn.close()
         flash('エラー：他人が借りている備品を返却することはできません。', 'danger')
         return redirect('/')
 
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
-    conn.execute('UPDATE equipment SET status = ?, borrower = ? WHERE id = ?', ('在庫あり', '', id))
-    conn.execute('UPDATE history SET return_date = ? WHERE user_id = ? AND equipment_id = ? AND return_date IS NULL', (now, current_user.id, id))
+    cur.execute('UPDATE equipment SET status = %s, borrower = %s WHERE id = %s', ('在庫あり', '', id))
+    cur.execute('UPDATE history SET return_date = %s WHERE user_id = %s AND equipment_id = %s AND return_date IS NULL', (now, current_user.id, id))
     conn.commit()
+    cur.close()
     conn.close()
     flash('返却しました！', 'success')
     return redirect('/')
@@ -311,8 +371,10 @@ def return_item(id):
 @login_required
 def delete_item(id):
     conn = get_db_connection()
-    conn.execute('DELETE FROM equipment WHERE id = ?', (id,))
+    cur = conn.cursor()
+    cur.execute('DELETE FROM equipment WHERE id = %s', (id,))
     conn.commit()
+    cur.close()
     conn.close()
     return redirect('/')
 
@@ -320,7 +382,10 @@ def delete_item(id):
 @login_required
 def manage_categories():
     conn = get_db_connection()
-    categories = conn.execute('SELECT * FROM categories ORDER BY display_order').fetchall()
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM categories ORDER BY display_order')
+    categories = cur.fetchall()
+    cur.close()
     conn.close()
     return render_template('categories.html', categories=categories)
 
@@ -330,13 +395,17 @@ def add_category():
     name = request.form['name']
     if name:
         conn = get_db_connection()
-        max_order = conn.execute('SELECT MAX(display_order) FROM categories').fetchone()[0]
-        new_order = (max_order + 1) if max_order is not None else 0
+        cur = conn.cursor()
+        cur.execute('SELECT MAX(display_order) FROM categories')
+        result = cur.fetchone()
+        max_order = result['max'] if result['max'] is not None else 0
+        new_order = max_order + 1
         try:
-            conn.execute('INSERT INTO categories (name, display_order) VALUES (?, ?)', (name, new_order))
+            cur.execute('INSERT INTO categories (name, display_order) VALUES (%s, %s)', (name, new_order))
             conn.commit()
-        except sqlite3.IntegrityError:
-            pass
+        except psycopg2.IntegrityError:
+            conn.rollback()
+        cur.close()
         conn.close()
     return redirect('/categories')
 
@@ -344,8 +413,10 @@ def add_category():
 @login_required
 def delete_category(id):
     conn = get_db_connection()
-    conn.execute('DELETE FROM categories WHERE id = ?', (id,))
+    cur = conn.cursor()
+    cur.execute('DELETE FROM categories WHERE id = %s', (id,))
     conn.commit()
+    cur.close()
     conn.close()
     return redirect('/categories')
 
@@ -354,9 +425,11 @@ def delete_category(id):
 def reorder_categories():
     new_order = request.json.get('order')
     conn = get_db_connection()
+    cur = conn.cursor()
     for index, category_id in enumerate(new_order):
-        conn.execute('UPDATE categories SET display_order = ? WHERE id = ?', (index, category_id))
+        cur.execute('UPDATE categories SET display_order = %s WHERE id = %s', (index, category_id))
     conn.commit()
+    cur.close()
     conn.close()
     return jsonify({'status': 'success'})
 
@@ -364,24 +437,40 @@ def reorder_categories():
 @login_required
 def delete_account():
     conn = get_db_connection()
-    borrowing_count = conn.execute('SELECT count(*) FROM equipment WHERE borrower = ?', (current_user.username,)).fetchone()[0]
+    cur = conn.cursor()
+    cur.execute('SELECT count(*) FROM equipment WHERE borrower = %s', (current_user.username,))
+    borrowing_count = cur.fetchone()['count']
+    
     if borrowing_count > 0:
         flash(f'未返却の備品が {borrowing_count} 個あります。全て返却してから退会してください。', 'danger')
+        cur.close()
         conn.close()
         return redirect('/mypage')
     try:
-        conn.execute('DELETE FROM users WHERE id = ?', (current_user.id,))
+        cur.execute('DELETE FROM users WHERE id = %s', (current_user.id,))
         conn.commit()
+        cur.close()
         conn.close()
         logout_user()
         flash('アカウントを削除しました。ご利用ありがとうございました。', 'info')
         return redirect('/')
     except Exception as e:
+        cur.close()
         conn.close()
         flash('削除中にエラーが発生しました。', 'danger')
         return redirect('/mypage')
 
+# --- DB初期化（初回のみ） ---
 if __name__ == '__main__':
-    if not os.path.exists('club_assets.db'):
+    # ローカル実行時も、DATABASE_URLが設定されていればPostgreSQLを使う
+    # 設定されていなければエラーになるか、開発用SQLiteにフォールバックするロジックが必要だが
+    # 今回はクラウド移行を優先し、ローカルでの実行は想定から外す（またはローカルでも環境変数を設定する前提）
+    # app.run(debug=True)
+    
+    # クラウド上でテーブルを作るため、起動時にinit_dbを呼ぶ
+    try:
         init_db()
+    except Exception as e:
+        print(f"DB接続エラー（ローカル実行時は無視してください）: {e}")
+        
     app.run(debug=True)
