@@ -10,10 +10,8 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/Sortable/1.15.0/Sortable.min.js"></script>
     
     <style>
-        /* ドラッグできることを示すカーソル */
         .draggable-item { cursor: grab; }
         .draggable-item:active { cursor: grabbing; }
-        /* ドラッグ中の見た目 */
         .sortable-ghost { opacity: 0.4; background-color: #f0f0f0; }
     </style>
 </head>
@@ -27,24 +25,38 @@
             </div>
             <div class="card-body">
                 
+                {% if current_user.is_admin %}
                 <div class="alert alert-info py-2" style="font-size: 0.9rem;">
-                    <i class="bi bi-info-circle"></i> リストをドラッグして並び替えできます。
+                    <i class="bi bi-info-circle"></i> リストをドラッグして並び替えできます（管理者機能）。
                 </div>
 
                 <form action="/categories/add" method="post" class="input-group mb-4">
                     <input type="text" name="name" class="form-control" placeholder="新しいカテゴリ名" required>
                     <button type="submit" class="btn btn-success"><i class="bi bi-plus-lg"></i> 追加</button>
                 </form>
+                {% else %}
+                <div class="alert alert-warning py-2" style="font-size: 0.9rem;">
+                    閲覧モードです。カテゴリの追加・削除・並び替えは管理者のみ可能です。
+                </div>
+                {% endif %}
 
                 <ul class="list-group" id="category-list">
                     {% for category in categories %}
-                    <li class="list-group-item d-flex justify-content-between align-items-center draggable-item" data-id="{{ category['id'] }}">
+                    <li class="list-group-item d-flex justify-content-between align-items-center {% if current_user.is_admin %}draggable-item{% endif %}" data-id="{{ category['id'] }}">
                         <div>
-                            <i class="bi bi-grip-vertical text-muted me-2"></i> {{ category['name'] }}
+                            {% if current_user.is_admin %}
+                                <i class="bi bi-grip-vertical text-muted me-2"></i> 
+                            {% else %}
+                                <i class="bi bi-tag-fill text-muted me-2"></i>
+                            {% endif %}
+                            {{ category['name'] }}
                         </div>
+                        
+                        {% if current_user.is_admin %}
                         <a href="/categories/delete/{{ category['id'] }}" onclick="return confirm('削除しますか？');" class="btn btn-sm btn-outline-danger border-0">
                             <i class="bi bi-trash"></i>
                         </a>
+                        {% endif %}
                     </li>
                     {% endfor %}
                 </ul>
@@ -52,39 +64,26 @@
         </div>
     </div>
 
+    {% if current_user.is_admin %}
     <script>
-        // リスト要素を取得
         var el = document.getElementById('category-list');
-        
-        // SortableJSを適用
         var sortable = Sortable.create(el, {
-            animation: 150, // アニメーション速度
-            handle: '.list-group-item', // どこを掴んだら動くか（全体）
-            
-            // ドラッグが終わった（指を離した）時に実行される処理
+            animation: 150,
+            handle: '.list-group-item',
             onEnd: function (evt) {
-                // 現在の並び順（IDのリスト）を取得
                 var newOrder = sortable.toArray();
-                
-                // サーバーに新しい順番を送信 (Ajax)
                 fetch('/categories/reorder', {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ order: newOrder }),
                 })
                 .then(response => response.json())
-                .then(data => {
-                    console.log('並び替え完了:', data);
-                })
-                .catch((error) => {
-                    console.error('エラー:', error);
-                    alert('並び替えの保存に失敗しました');
-                });
+                .then(data => { console.log('並び替え完了:', data); })
+                .catch((error) => { console.error('エラー:', error); });
             }
         });
     </script>
+    {% endif %}
 
 </body>
 </html>
