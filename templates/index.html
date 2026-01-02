@@ -135,7 +135,11 @@
                             <td>{{ item['id'] }}</td>
                             <td>
                                 {% if item['image_filename'] %}
-                                    <img src="{{ url_for('static', filename='uploads/' + item['image_filename']) }}" class="thumbnail" alt="備品写真">
+                                    {% if item['image_filename'].startswith('http') %}
+                                        <img src="{{ item['image_filename'] }}" class="thumbnail" alt="備品写真">
+                                    {% else %}
+                                        <img src="{{ url_for('static', filename='uploads/' + item['image_filename']) }}" class="thumbnail" alt="備品写真">
+                                    {% endif %}
                                 {% else %}
                                     <span class="text-muted" style="font-size: 0.8rem;">No Image</span>
                                 {% endif %}

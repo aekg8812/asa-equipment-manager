@@ -8,6 +8,11 @@ from flask_login import LoginManager, UserMixin, login_user, login_required, log
 import datetime
 from functools import wraps
 
+# ★Cloudinaryのインポート
+import cloudinary
+import cloudinary.uploader
+import cloudinary.api
+
 app = Flask(__name__)
 app.secret_key = 'secret_key_asa_project'
 
@@ -16,6 +21,14 @@ app.secret_key = 'secret_key_asa_project'
 # ここに管理者にしたいユーザー名をカンマ区切りで列挙してください
 # ==========================================
 ADMIN_USERNAMES = ["井手彩翔", "dkawa"] 
+
+# --- Cloudinary設定 ---
+cloudinary.config(
+    cloud_name = os.environ.get('CLOUDINARY_CLOUD_NAME'),
+    api_key = os.environ.get('CLOUDINARY_API_KEY'),
+    api_secret = os.environ.get('CLOUDINARY_API_SECRET'),
+    secure = True
+)
 
 # --- Flask-Login ---
 login_manager = LoginManager()
@@ -52,27 +65,21 @@ def admin_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
-# --- 設定 ---
-UPLOAD_FOLDER = 'static/uploads'
-ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
-
 # --- DB設定 (PostgreSQL対応) ---
 def get_db_connection():
     database_url = os.environ.get('DATABASE_URL')
     if database_url:
         conn = psycopg2.connect(database_url, cursor_factory=RealDictCursor)
     else:
-        # ローカル開発用
-        raise Exception("DATABASE_URLが見つかりません。RenderのEnvironment設定を確認してください。")
+        # Cloudinary導入後はRender環境変数が必須になるためエラーを出す
+        # ローカルで動かす場合も環境変数を設定してください
+        print("警告: DATABASE_URLが設定されていません")
+        return None
     return conn
 
 def init_db():
     conn = get_db_connection()
+    if conn is None: return
     cur = conn.cursor()
     
     # 1. 備品
@@ -117,21 +124,17 @@ def init_db():
     # マイグレーション: is_adminカラムの追加
     try:
         cur.execute("ALTER TABLE users ADD COLUMN is_admin BOOLEAN DEFAULT FALSE;")
-        print("is_adminカラムを追加しました。")
     except psycopg2.errors.DuplicateColumn:
         conn.rollback() 
     except Exception as e:
         conn.rollback()
         print(f"カラム追加スキップ: {e}")
 
-    # ★管理者権限の一括付与（複数人対応）
+    # 管理者権限の一括付与
     if ADMIN_USERNAMES:
-        # まず全員の管理者権限をリセットしたくない場合はこのままでOK
-        # リストにあるユーザーを全員 TRUE に更新する
         for name in ADMIN_USERNAMES:
             cur.execute("UPDATE users SET is_admin = TRUE WHERE username = %s", (name,))
         conn.commit()
-        print(f"管理者権限を更新しました: {ADMIN_USERNAMES}")
     
     # カテゴリ初期データ
     cur.execute('SELECT count(*) FROM categories')
@@ -184,7 +187,6 @@ def register():
         cur = conn.cursor()
         try:
             hashed_password = generate_password_hash(password)
-            # 新規登録時はデフォルトで一般ユーザー(is_admin=False)
             cur.execute('INSERT INTO users (username, password_hash, is_admin) VALUES (%s, %s, %s)', (username, hashed_password, False))
             conn.commit()
             flash('登録完了！ログインしてください。', 'success')
@@ -293,7 +295,7 @@ def all_status():
     conn.close()
     return render_template('all_status.html', users=users, all_history=all_history)
 
-# ★管理者のみ
+# ★管理者のみ: Cloudinary対応版
 @app.route('/add', methods=['POST'])
 @login_required
 @admin_required
@@ -302,19 +304,22 @@ def add_item():
         id_val = request.form['id']
         name = request.form['name']
         category = request.form['category']
-        image_filename = None
+        
+        # Cloudinaryへ画像アップロード
+        image_url = None
         if 'image' in request.files:
             file = request.files['image']
-            if file and allowed_file(file.filename):
-                filename = secure_filename(file.filename)
-                timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S_')
-                image_filename = timestamp + filename
-                file.save(os.path.join(app.config['UPLOAD_FOLDER'], image_filename))
+            if file and file.filename != '':
+                # ファイルをCloudinaryに送信
+                upload_result = cloudinary.uploader.upload(file)
+                # 戻り値からURLを取得
+                image_url = upload_result['secure_url']
         
         conn = get_db_connection()
         cur = conn.cursor()
+        # DBにはファイル名ではなく、URL全体を保存する
         cur.execute('INSERT INTO equipment (id, name, category, status, borrower, image_filename) VALUES (%s, %s, %s, %s, %s, %s)',
-                     (id_val, name, category, '在庫あり', '', image_filename))
+                     (id_val, name, category, '在庫あり', '', image_url))
         conn.commit()
         cur.close()
         conn.close()
@@ -323,8 +328,11 @@ def add_item():
     except psycopg2.IntegrityError:
         flash(f"エラー：ID {id_val} は既に存在するため登録できません。", 'danger')
         return redirect('/')
+    except Exception as e:
+        flash(f"アップロードエラー: {e}", 'danger')
+        return redirect('/')
 
-# ★管理者のみ
+# ★管理者のみ: Cloudinary対応版
 @app.route('/edit/<int:id>', methods=['GET', 'POST'])
 @login_required
 @admin_required
@@ -341,16 +349,19 @@ def edit_item(id):
             new_id = request.form['id']
             name = request.form['name']
             category = request.form['category']
-            new_image_filename = item['image_filename']
+            
+            # 画像URLは既存のものをデフォルトにする
+            new_image_url = item['image_filename']
+            
             if 'image' in request.files:
                 file = request.files['image']
-                if file and allowed_file(file.filename):
-                    filename = secure_filename(file.filename)
-                    timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S_')
-                    new_image_filename = timestamp + filename
-                    file.save(os.path.join(app.config['UPLOAD_FOLDER'], new_image_filename))
+                if file and file.filename != '':
+                    # 新しい画像があればCloudinaryへ
+                    upload_result = cloudinary.uploader.upload(file)
+                    new_image_url = upload_result['secure_url']
+
             cur.execute('UPDATE equipment SET id = %s, name = %s, category = %s, image_filename = %s WHERE id = %s', 
-                         (new_id, name, category, new_image_filename, id))
+                         (new_id, name, category, new_image_url, id))
             conn.commit()
             cur.close()
             conn.close()
@@ -361,6 +372,11 @@ def edit_item(id):
             cur.close()
             conn.close()
             return render_template('edit.html', item=item, categories=categories, error=f"エラー：ID重複")
+        except Exception as e:
+            conn.rollback()
+            cur.close()
+            conn.close()
+            return render_template('edit.html', item=item, categories=categories, error=f"エラー: {e}")
     
     cur.close()
     conn.close()
@@ -416,7 +432,6 @@ def return_item(id):
     flash('返却しました！', 'success')
     return redirect('/')
 
-# ★管理者のみ
 @app.route('/delete/<int:id>')
 @login_required
 @admin_required
@@ -515,7 +530,6 @@ def delete_account():
         flash('削除中にエラーが発生しました。', 'danger')
         return redirect('/mypage')
 
-# ★管理者のみ: 他ユーザーの削除
 @app.route('/delete_user/<int:user_id>', methods=['POST'])
 @login_required
 @admin_required
